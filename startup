@@ -16,4 +16,21 @@ echo "
 
 "
 if [ -f .env ] ; then  set -o allexport; source .env; set +o allexport ; fi
-if [ $SESSION1 ] ; then python3 multi_client.py ; else python3 -m pyUltroid ; fi
+
+run_bot() {
+    if [ -n "$SESSION1" ] ; then
+        python3 multi_client.py
+    else
+        python3 -m pyUltroid
+    fi
+}
+
+while true; do
+    run_bot
+    EXIT_CODE=$?
+    if [ "$EXIT_CODE" -eq 0 ] || [ "$EXIT_CODE" -eq 130 ] || [ "$EXIT_CODE" -eq 143 ]; then
+        break
+    fi
+    echo "Ultroid exited with code $EXIT_CODE (unexpected kill/crash). Restarting in 3s..."
+    sleep 3
+done
