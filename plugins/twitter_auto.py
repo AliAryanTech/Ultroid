@@ -1090,11 +1090,94 @@ async def _download_direct(
     return dest_path
 
 
-async def _prepare_thumb(thumb_url: str | None, out_base: str) -> tuple[str | None, bool]:
-    """Return (thumb_path, should_cleanup) from API thumbnail or ULTConfig/random Ultroid image."""
+async def _extract_random_thumb(filepath: str) -> str | None:
+    """Extract a random frame from a video file as a JPEG thumbnail, falling back to 1s / 0s."""
+    ffprobe = shutil.which("ffprobe") or "ffprobe"
+    ffmpeg = shutil.which("ffmpeg") or "ffmpeg"
+    duration = 0.0
+    try:
+        probe = await asyncio.create_subprocess_exec(
+            ffprobe,
+            "-v",
+            "error",
+            "-show_entries",
+            "format=duration",
+            "-of",
+            "default=noprint_wrappers=1:nokey=1",
+            filepath,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.DEVNULL,
+        )
+        stdout, _ = await probe.communicate()
+        duration = float(stdout.decode().strip() or 0)
+    except Exception:
+        duration = 0.0
+
+    seeks: list[float] = []
+    if duration > 0:
+        margin = duration * 0.05
+        seeks.append(random.uniform(margin, max(margin, duration - margin)))
+    seeks.extend([1.0, 0.0])
+
+    thumb_path = f"{filepath}_rthumb.jpg"
+    for seek_time in seeks:
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                ffmpeg,
+                "-y",
+                "-ss",
+                f"{seek_time:.3f}",
+                "-i",
+                filepath,
+                "-vframes",
+                "1",
+                "-q:v",
+                "2",
+                thumb_path,
+                stdout=asyncio.subprocess.DEVNULL,
+                stderr=asyncio.subprocess.DEVNULL,
+            )
+            await proc.communicate()
+            if os.path.exists(thumb_path) and os.path.getsize(thumb_path) > 0:
+                return thumb_path
+        except Exception:
+            pass
+    try:
+        if os.path.exists(thumb_path):
+            os.remove(thumb_path)
+    except OSError:
+        pass
+    return None
+
+
+async def _prepare_thumb(
+    thumb_url: str | None,
+    out_base: str,
+    video_path: str | None = None,
+    fallback_random: bool = False,
+    headers: dict | None = None,
+) -> tuple[str | None, bool]:
+    """Return (thumb_path, should_cleanup) from API thumbnail, random video frame fallback, or ULTConfig/random Ultroid image."""
+    if thumb_url and str(thumb_url).startswith("http") and "/bl:" not in str(thumb_url):
+        thumb_path = f"{out_base}_thumb.jpg"
+        try:
+            await _download_direct(str(thumb_url), thumb_path, timeout_sec=8, headers=headers)
+            if os.path.exists(thumb_path) and os.path.getsize(thumb_path) > 0:
+                return thumb_path, True
+        except Exception as ex:
+            LOGS.debug(f"Thumbnail download failed ({thumb_url}): {ex}")
+            if os.path.exists(thumb_path):
+                try:
+                    os.remove(thumb_path)
+                except OSError:
+                    pass
+
+    if fallback_random and video_path:
+        rthumb = await _extract_random_thumb(video_path)
+        if rthumb:
+            return rthumb, True
+
     candidates = []
-    if thumb_url:
-        candidates.append(thumb_url)
     cfg_thumb = getattr(ULTConfig, "thumb", None)
     if cfg_thumb:
         if os.path.exists(str(cfg_thumb)):
@@ -1580,7 +1663,13 @@ async def _twdl_callback(event):
         )
 
         thumb_res, attr_res = await asyncio.gather(
-            _prepare_thumb(entry.get("thumbnail"), out_base),
+            _prepare_thumb(
+                entry.get("thumbnail"),
+                out_base,
+                video_path=file_path,
+                fallback_random=bool(is_yp and not opt["is_audio"]),
+                headers=req_headers,
+            ),
             set_attributes(file_path),
             return_exceptions=True,
         )
